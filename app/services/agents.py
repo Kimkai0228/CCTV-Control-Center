@@ -330,6 +330,8 @@ def job_payload_for_agent(db: Session, job: models.Job) -> dict[str, Any]:
         "download": {
             "direct": direct_download,
             "keep_days": max(1, as_int(get_setting(db, "agents.keep_files_days"), 7)),
+            "retry_attempts": max(1, as_int(get_setting(db, "jobs.retry_attempts"), 5)),
+            "retry_delays": get_setting(db, "jobs.retry_delays") or "3,5,8,12",
         },
     }
 
@@ -357,13 +359,18 @@ def claim_next_job(db: Session, agent: models.Agent) -> models.Job | None:
     return job
 
 
-def _notify_finished(db: Session, job: models.Job, text: str) -> None:
+def _notify_finished(
+    db: Session,
+    job: models.Job,
+    text: str,
+    reply_markup: dict[str, Any] | None = None,
+) -> None:
     from . import telegram
 
     if not job.telegram_chat_id:
         return
     try:
-        telegram.send_message(db, text)
+        telegram.send_message(db, text, reply_markup=reply_markup)
     except Exception:
         pass
 
@@ -450,15 +457,29 @@ def update_progress(
 
     payload = json.loads(job.request_json or "{}")
     if status in {"completed", "partial"} and payload.get("notify_telegram"):
+        from . import telegram
+
         lines = [f"✅ <b>Footage ready on {agent.campus.upper()} agent</b> · {job.folder_name}"]
         if job.drive_link:
             lines.append(f'🔗 <a href="{job.drive_link}">Open Google Drive folder</a>')
-        _notify_finished(db, job, "\n".join(lines))
+        merged = json.loads(job.result_json or "{}")
+        failed = any(
+            row.get("status") == "failed" for row in (merged.get("cameras") or [])
+        )
+        _notify_finished(
+            db,
+            job,
+            "\n".join(lines),
+            telegram.retry_markup(job.id) if failed else None,
+        )
     elif status == "failed" and payload.get("notify_telegram"):
+        from . import telegram
+
         _notify_finished(
             db,
             job,
             f"❌ <b>Agent job failed</b> · {job.folder_name}\n{job.message}",
+            telegram.retry_markup(job.id),
         )
     return job
 

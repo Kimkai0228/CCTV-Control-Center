@@ -37,6 +37,7 @@ INT_KEYS = {
     "compression.max_parallel",
     "jobs.max_workers",
     "jobs.keep_local_days",
+    "jobs.retry_attempts",
     "health.interval_minutes",
     "health.hdd_threshold_percent",
     "health.alert_cooldown_minutes",
@@ -81,9 +82,23 @@ def _normalise(key: str, value: Any) -> str:
             raise ValueError("Worker count must be between 1 and 8")
         if key in {"jobs.keep_local_days", "agents.keep_files_days"} and not 1 <= number <= 365:
             raise ValueError("Retention must be between 1 and 365 days")
+        if key == "jobs.retry_attempts" and not 1 <= number <= 10:
+            raise ValueError("Retry attempts must be between 1 and 10")
         if key in {"compression.qsv_quality", "compression.cpu_crf"}:
             return str(max(1, min(51, number)))
         return str(number)
+    if key == "jobs.retry_delays":
+        parts = [part.strip() for part in str(value or "").split(",") if part.strip()]
+        try:
+            numbers = [float(part) for part in parts]
+        except ValueError as exc:
+            raise ValueError("Retry delays must be comma-separated seconds") from exc
+        if not numbers or any(number < 0 or number > 300 for number in numbers):
+            raise ValueError("Retry delays must be between 0 and 300 seconds")
+        return ",".join(
+            str(int(number)) if number.is_integer() else str(number)
+            for number in numbers
+        )
     if key in FLOAT_KEYS:
         return str(value)
     if key in {"compression.qsv_preset", "compression.cpu_preset"}:

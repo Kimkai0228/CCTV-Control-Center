@@ -34,7 +34,13 @@ from .config import (
 )
 from .services import drive
 from .services.compressor import compress_file
-from .services.downloader import download_camera, parse_boundary, safe_filename
+from .services.downloader import (
+    DEFAULT_RETRY_ATTEMPTS,
+    DEFAULT_RETRY_DELAYS,
+    download_camera_with_retry,
+    parse_boundary,
+    safe_filename,
+)
 
 _stop = threading.Event()
 _thread: threading.Thread | None = None
@@ -244,6 +250,22 @@ def _run_job(payload: dict[str, Any]) -> None:
         keep_days = 0
     if keep_days > 0:
         _keep_days = max(1, min(365, keep_days))
+    try:
+        retry_attempts = max(
+            1, int(download_settings.get("retry_attempts") or DEFAULT_RETRY_ATTEMPTS)
+        )
+    except (TypeError, ValueError):
+        retry_attempts = DEFAULT_RETRY_ATTEMPTS
+    try:
+        retry_delays = tuple(
+            float(part.strip())
+            for part in str(
+                download_settings.get("retry_delays") or ""
+            ).split(",")
+            if part.strip()
+        ) or DEFAULT_RETRY_DELAYS
+    except (TypeError, ValueError):
+        retry_delays = DEFAULT_RETRY_DELAYS
     work_dir = WORK_DIR / f"agent_{job_id}_{safe_filename(ref, str(job_id))}"
     errors: list[str] = []
     failed_rows: list[dict[str, Any]] = []
@@ -296,7 +318,41 @@ def _run_job(payload: dict[str, Any]) -> None:
                 if state.get("cancel"):
                     cancel_state["cancel"] = True
 
-            ok, message = download_camera(nvr, channel, start_dt, end_dt, path, progress)
+            def on_retry(
+                next_attempt: int,
+                total_attempts: int,
+                delay: float,
+                last_error: str,
+                *,
+                index: int = index,
+                item: dict[str, Any] = item,
+                channel: int = channel,
+            ) -> None:
+                state = _post_progress(
+                    job_id,
+                    status="running",
+                    progress=3 + int((index / total) * 42),
+                    message=(
+                        f"Retrying {item.get('name') or ('CH' + str(channel))} "
+                        f"({next_attempt}/{total_attempts}) in {delay:.0f}s: "
+                        f"{last_error[:120]}"
+                    ),
+                )
+                if state.get("cancel"):
+                    cancel_state["cancel"] = True
+
+            ok, message = download_camera_with_retry(
+                nvr,
+                channel,
+                start_dt,
+                end_dt,
+                path,
+                progress,
+                attempts=retry_attempts,
+                delays=retry_delays,
+                cancel_check=lambda: cancel_state["cancel"],
+                on_retry=on_retry,
+            )
             if cancel_state["cancel"]:
                 _post_progress(job_id, status="cancelled", progress=0, message="Cancelled by operator")
                 return

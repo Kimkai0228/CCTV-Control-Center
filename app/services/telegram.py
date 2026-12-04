@@ -126,6 +126,15 @@ def send_webapp_button(db: Session, url: str, text: str, chat_id: str | None = N
     return send_message(db, text, chat_id or get_group_id(db), reply_markup=markup)
 
 
+def retry_markup(job_id: int) -> dict[str, Any]:
+    """Inline keyboard with a retry button for a failed footage job."""
+    return {
+        "inline_keyboard": [
+            [{"text": "🔁 Retry failed cameras", "callback_data": f"retry|{job_id}"}]
+        ]
+    }
+
+
 def send_test(db: Session, chat_id: str | None = None) -> tuple[bool, str]:
     token = get_token(db)
     if not token:

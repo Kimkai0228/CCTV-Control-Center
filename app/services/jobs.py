@@ -22,7 +22,13 @@ from ..settings_service import as_bool, as_int, get_all_settings, get_setting
 from . import drive, mailer, telegram
 from .compressor import compress_file
 from .download_links import build_agent_download_url
-from .downloader import download_camera, parse_boundary, safe_filename
+from .downloader import (
+    DEFAULT_RETRY_ATTEMPTS,
+    DEFAULT_RETRY_DELAYS,
+    download_camera_with_retry,
+    parse_boundary,
+    safe_filename,
+)
 
 _executor: ThreadPoolExecutor | None = None
 _executor_lock = threading.Lock()
@@ -146,6 +152,15 @@ def _camera_key(nvr_id: Any, channel: Any) -> tuple[int, int]:
         return 0, 0
 
 
+def _retry_delays(value: Any, fallback: tuple[float, ...]) -> tuple[float, ...]:
+    """Parse the comma-separated retry delay setting without raising."""
+    try:
+        parts = tuple(float(part.strip()) for part in str(value or "").split(",") if part.strip())
+    except (TypeError, ValueError):
+        return fallback
+    return parts or fallback
+
+
 def retry_targets(job: models.Job) -> list[tuple[int, int]]:
     """Cameras queued by a retry request, encoded in ``retry_json``."""
     if not job.retry_json:
@@ -227,6 +242,105 @@ def merge_retry_result(
     merged["files"] = files
     merged["errors"] = errors
     return merged
+
+
+class RetryError(Exception):
+    """A retry request that cannot be fulfilled; message is user-safe."""
+
+    def __init__(self, message: str, status_code: int = 400):
+        super().__init__(message)
+        self.message = message
+        self.status_code = status_code
+
+
+def _normalise_retry_cameras(cameras: Any) -> list[tuple[int, int]]:
+    keys: list[tuple[int, int]] = []
+    for item in cameras or []:
+        if isinstance(item, dict):
+            key = _camera_key(item.get("nvr_id"), item.get("channel"))
+        else:
+            try:
+                key = (int(item[0]), int(item[1]))
+            except (TypeError, ValueError, IndexError):
+                key = (0, 0)
+        if key != (0, 0) and key not in keys:
+            keys.append(key)
+    return keys
+
+
+def retry_job(
+    db: Session,
+    job_id: int,
+    cameras: Any = None,
+) -> models.Job:
+    """Queue only the failed cameras of a finished job for another run.
+
+    Shared by the WebUI/API retry endpoint and the Telegram retry button so
+    both paths keep the same merge, agent routing and email behaviour.
+    """
+    job = db.get(models.Job, job_id)
+    if not job:
+        raise RetryError("Job not found", 404)
+    if job.status in {"queued", "dispatched", "running"}:
+        raise RetryError("This job is still running")
+
+    result = json.loads(job.result_json) if job.result_json else {}
+    failed_rows = [
+        row for row in (result.get("cameras") or []) if row.get("status") == "failed"
+    ]
+    failed_keys = {
+        _camera_key(row.get("nvr_id"), row.get("channel")) for row in failed_rows
+    }
+    failed_keys.discard((0, 0))
+
+    requested: list[tuple[int, int]] = []
+    for key in _normalise_retry_cameras(cameras):
+        if key not in failed_keys:
+            raise RetryError(
+                f"Camera CH{key[1]} did not fail in this job"
+            )
+        if key not in requested:
+            requested.append(key)
+    if not requested:
+        requested = sorted(failed_keys)
+
+    if not requested:
+        # Older jobs only stored error strings. Fall back to the original
+        # camera list, but only for a job that actually finished with errors.
+        if job.status not in {"failed", "partial"}:
+            raise RetryError("No failed cameras to retry")
+        request_data = json.loads(job.request_json or "{}")
+        requested = [
+            _camera_key(item.get("nvr_id"), item.get("channel"))
+            for item in (request_data.get("cameras") or [])
+        ]
+        requested = [key for key in requested if key != (0, 0)]
+    if not requested:
+        raise RetryError("No failed cameras to retry")
+
+    job.retry_json = json.dumps(
+        [{"nvr_id": nvr_id, "channel": channel} for nvr_id, channel in requested]
+    )
+    job.status = "queued"
+    job.progress = 0
+    job.message = f"Queued to retry {len(requested)} camera(s)"
+    job.error = None
+    job.finished_at = None
+    job.started_at = None
+    job.cancel_requested = False
+    db.commit()
+
+    from . import agents as agent_service
+
+    agent = job.agent if job.agent and job.agent.enabled else None
+    if agent is not None:
+        agent_service.dispatch_job(db, job, agent)
+    else:
+        if job.agent_id is not None:
+            job.agent_id = None
+            db.commit()
+        start_job(job.id)
+    return job
 
 
 def _camera_row(
@@ -615,6 +729,12 @@ def _run_job(job_id: int) -> None:
         # --- Phase 1: download -----------------------------------------
         downloaded: list[dict[str, Any]] = []
         total_cams = max(1, len(entries))
+        retry_attempts = max(
+            1, as_int(settings.get("jobs.retry_attempts"), DEFAULT_RETRY_ATTEMPTS)
+        )
+        retry_delays = _retry_delays(
+            settings.get("jobs.retry_delays"), DEFAULT_RETRY_DELAYS
+        )
         row_index = {
             _camera_key(row.get("nvr_id"), row.get("channel")): row for row in camera_rows
         }
@@ -628,14 +748,41 @@ def _run_job(job_id: int) -> None:
             def progress(value: int, text: str, index=index):
                 reporter.update(3 + int(((index + value / 100) / total_cams) * 42), text)
 
-            ok, message = download_camera(
+            def on_retry(
+                next_attempt: int,
+                total_attempts: int,
+                delay: float,
+                last_error: str,
+                *,
+                index: int = index,
+                entry: dict[str, Any] = entry,
+            ) -> None:
+                remaining = max(0, total_attempts - next_attempt + 1)
+                reporter.update(
+                    3 + int((index / total_cams) * 42),
+                    (
+                        f"Retrying {entry['camera_name']} from {entry['nvr_name']} "
+                        f"({next_attempt}/{total_attempts}, {remaining} left) in "
+                        f"{delay:.0f}s: {last_error[:120]}"
+                    ),
+                    force=True,
+                )
+
+            ok, message = download_camera_with_retry(
                 entry["nvr"],
                 entry["channel"],
                 start_dt,
                 end_dt,
                 entry["path"],
                 progress,
+                attempts=retry_attempts,
+                delays=retry_delays,
+                cancel_check=reporter.cancel_requested,
+                on_retry=on_retry,
             )
+            if message == "Cancelled" and reporter.cancel_requested():
+                _finish_cancelled(db, job)
+                return
             row = row_index.get(_camera_key(entry["nvr"].id, entry["channel"]))
             if ok and os.path.exists(entry["path"]) and os.path.getsize(entry["path"]) > 0:
                 downloaded.append(entry)
@@ -687,6 +834,7 @@ def _run_job(job_id: int) -> None:
                     db,
                     f"{icon} <b>{title}</b> · {telegram.esc(job.folder_name)}\n{telegram.esc(failure[:500])}",
                     chat_id=job.telegram_chat_id,
+                    reply_markup=telegram.retry_markup(job.id),
                 )
             return
 
@@ -913,7 +1061,11 @@ def _run_job(job_id: int) -> None:
                 )
             elif warnings_list:
                 lines.append(f"⚠️ {len(warnings_list)} warning(s): {telegram.esc(warnings_list[0])}")
-            telegram.send_message(db, "\n".join(lines))
+            telegram.send_message(
+                db,
+                "\n".join(lines),
+                reply_markup=telegram.retry_markup(job.id) if failed_cameras else None,
+            )
     except Exception as exc:
         try:
             if job:
@@ -935,6 +1087,7 @@ def _run_job(job_id: int) -> None:
                         db,
                         f"❌ <b>Job failed</b> · {telegram.esc(job.folder_name)}\n{telegram.esc(str(exc)[:500])}",
                         chat_id=job.telegram_chat_id,
+                        reply_markup=telegram.retry_markup(job.id),
                     )
         except Exception:
             pass

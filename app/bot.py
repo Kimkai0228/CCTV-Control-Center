@@ -55,16 +55,21 @@ def _group_id(db: Session) -> str:
     return get_setting(db, "telegram.group_id").strip()
 
 
-def _allowed(message_or_call) -> bool:
+def _allowed(message_or_call, *, allow_alert_chat: bool = False) -> bool:
     with _db() as db:
         group = _group_id(db)
-        if not group:
+        allowed = {group} if group else set()
+        if allow_alert_chat:
+            alert_chat = get_setting(db, "telegram.alert_chat_id").strip()
+            if alert_chat:
+                allowed.add(alert_chat)
+        if not allowed:
             return True
         chat = getattr(getattr(message_or_call, "chat", None), "id", None)
         if chat is None:
             chat = getattr(getattr(message_or_call, "message", None), "chat", None)
             chat = getattr(chat, "id", None)
-        return str(chat) == str(group)
+        return str(chat) in allowed
 
 
 def _say(chat_id, text: str, markup=None):
@@ -479,11 +484,11 @@ def _cmd_id(message):
 
 
 def _on_callback(call):
-    if not _allowed(call):
+    data = call.data or ""
+    if not _allowed(call, allow_alert_chat=data.startswith("retry|")):
         _answer(call)
         return
     user_id = call.from_user.id
-    data = call.data or ""
     chat_id = call.message.chat.id
     message_id = call.message.message_id
 
@@ -497,7 +502,7 @@ def _on_callback(call):
 
     with _sessions_lock:
         session = _sessions.get(user_id)
-    if session is None and data not in {"close"} and not data.startswith(("cancel|", "email|")):
+    if session is None and data not in {"close"} and not data.startswith(("cancel|", "email|", "retry|")):
         _answer(call, "Session expired. Send /tk again.", alert=True)
         return
 
@@ -636,7 +641,36 @@ def _on_callback(call):
             return
 
         if data.startswith("retry|"):
-            _answer(call, "Open /tkbaboy to retry in the MiniApp.", alert=True)
+            try:
+                job_id = int(data.split("|", 1)[1])
+            except (TypeError, ValueError):
+                _answer(call, "Invalid retry request.", alert=True)
+                return
+            with _db() as db:
+                try:
+                    job = job_service.retry_job(db, job_id)
+                except job_service.RetryError as exc:
+                    _answer(call, exc.message, alert=True)
+                    return
+                audit(
+                    db,
+                    None,
+                    "job_retry",
+                    f"bot {job.ref} · retry requested from Telegram",
+                )
+                job_ref = job.ref
+            _answer(call, "Retrying failed cameras…")
+            _edit(
+                chat_id,
+                message_id,
+                f"⏳ <b>Retrying failed cameras…</b>\n📁 {_esc(job_ref)}",
+                _menu([[("✖️ Cancel job", f"cancel|{job_id}")]]),
+            )
+            threading.Thread(
+                target=_watch_job,
+                args=(job_id, chat_id, message_id),
+                daemon=True,
+            ).start()
             return
     except Exception as exc:
         print(f"[bot] callback error: {exc}")
@@ -733,11 +767,17 @@ def _watch_job(job_id: int, chat_id: int, message_id: int):
                 message = job.message or ""
                 drive_link = job.drive_link
                 payload = json.loads(job.request_json or "{}")
+                result = json.loads(job.result_json) if job.result_json else {}
                 error = job.error
         except Exception:
             time.sleep(5)
             continue
 
+        failed_cameras = [
+            row
+            for row in (result.get("cameras") or [])
+            if row.get("status") == "failed"
+        ]
         bar = "▰" * int(progress / 10) + "▱" * (10 - int(progress / 10))
         if status in {"queued", "dispatched", "running"}:
             waiting = status == "dispatched"
@@ -752,11 +792,18 @@ def _watch_job(job_id: int, chat_id: int, message_id: int):
             text = f"✅ <b>Footage ready</b>\n\n📁 {_esc(folder)}\n📹 {len(payload.get('cameras', []))} camera(s)\n"
             if drive_link:
                 text += f'🔗 <a href="{drive_link}">Open Google Drive folder</a>\n'
+            if failed_cameras:
+                text += (
+                    f"\n⚠️ {len(failed_cameras)} camera(s) still failing: "
+                    f"<i>{_esc(str(failed_cameras[0].get('message') or ''))[:300]}</i>\n"
+                )
             text += "\nChoose who should receive access:"
             rows = []
             if payload.get("requester_email"):
                 rows.append([("📧 Send to requester", f"email|req|{job_id}")])
             rows.append([("👔 Send to approver", f"email|boss|{job_id}")])
+            if failed_cameras:
+                rows.append([("🔁 Retry failed cameras", f"retry|{job_id}")])
             rows.append([("🎬 New request", "close")])
             markup = _menu(rows, add_close=False)
         elif status == "cancelled":
@@ -764,7 +811,9 @@ def _watch_job(job_id: int, chat_id: int, message_id: int):
             markup = _menu([[("🎬 New request", "close")]], add_close=False)
         else:
             text = f"❌ <b>Job failed</b>\n\n📁 {_esc(folder)}\n<code>{_esc(error or message)[:700]}</code>"
-            markup = _menu([[("🎬 New request", "close")]], add_close=False)
+            rows = [[("🔁 Retry failed cameras", f"retry|{job_id}")]]
+            rows.append([("🎬 New request", "close")])
+            markup = _menu(rows, add_close=False)
 
         if text != last_text:
             _edit(chat_id, message_id, text, markup)

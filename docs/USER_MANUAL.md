@@ -186,6 +186,12 @@ Successful and failed cameras are shown together in the original request order.
 
 ### 6.4 Retrying
 
+- **Automatic** — before a camera is marked failed, its download is retried
+  five times with short delays (about two minutes in total). Configure this in
+  **Settings → Jobs → Automatic download retries / Retry delays**.
+- **Telegram** — failed-job notifications include a **🔁 Retry failed cameras**
+  button. It runs the same retry path as the WebUI, keeps the original email
+  recipients and re-opens the job progress message.
 - **Retry one camera** — click **↻ Retry** on its red row.
 - **Retry all failed** — click **↻ Retry all N failed cameras**.
 

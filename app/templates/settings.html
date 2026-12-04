@@ -105,6 +105,8 @@
           <div class="field"><label>Keep local files (days)</label><input class="input" type="number" min="1" max="365" data-setting="jobs.keep_local_days"></div>
           <div class="field"><label>Agent keep files (days)</label><input class="input" type="number" min="1" max="365" data-setting="agents.keep_files_days"></div>
           <div class="field"><label>Default folder name</label><input class="input" data-setting="jobs.default_folder_name"></div>
+          <div class="field"><label>Automatic download retries</label><input class="input" type="number" min="1" max="10" data-setting="jobs.retry_attempts"></div>
+          <div class="field"><label>Retry delays (seconds)</label><input class="input" placeholder="3,5,8,12" data-setting="jobs.retry_delays"></div>
         </div>
         <div class="row-between"><span class="tiny faint">Main-host copies are downloadable until retention expires. Agent files stay on the campus host for the agent retention period when direct download is enabled.</span><button class="btn" data-save="jobs">Save jobs</button></div>
       </div>
@@ -253,7 +255,7 @@
     branding: ['app.name','app.organization','app.public_url','app.theme','app.campus','app.logo_url','app.primary_color','app.secondary_color','app.accent_color','app.background_color'],
     compression: ['compression.enabled','compression.backend','compression.qsv_preset','compression.qsv_quality','compression.cpu_preset','compression.cpu_crf','compression.max_parallel'],
     live: ['live.quality','live.stream'],
-    jobs: ['jobs.max_workers','jobs.keep_local_days','agents.keep_files_days','jobs.default_folder_name'],
+    jobs: ['jobs.max_workers','jobs.keep_local_days','agents.keep_files_days','jobs.default_folder_name','jobs.retry_attempts','jobs.retry_delays'],
     security: ['security.session_hours'],
     health: ['health.enabled','health.interval_minutes','health.alert_cooldown_minutes','health.hdd_threshold_percent','health.nvr_offline_alert','health.offline_camera_alert','health.hdd_capacity_alert'],
     agents: ['agents.enabled','agents.strict_campus','agents.fallback_local','agents.claim_timeout_minutes','agents.job_timeout_minutes','agents.heartbeat_offline_minutes','agents.poll_seconds','agents.direct_download','api.enabled'],

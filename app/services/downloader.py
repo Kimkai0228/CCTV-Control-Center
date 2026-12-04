@@ -428,6 +428,83 @@ def download_camera(
     return False, f"Unsupported protocol: {nvr.protocol}"
 
 
+# Errors that will not improve by trying again (bad configuration / no
+# recording support).  Retrying these would only delay the failure report.
+_NON_RETRYABLE_DOWNLOAD_ERRORS = (
+    "unsupported protocol",
+    "rtsp-only devices",
+    "end time must be after start time",
+    "sdk library not found",
+)
+
+# Five attempts inside roughly two minutes.  The delays are intentionally
+# short so a camera that recovers quickly does not hold the whole job for the
+# full window, while a flaky NVR still gets several chances.
+DEFAULT_RETRY_ATTEMPTS = 5
+DEFAULT_RETRY_DELAYS = (3, 5, 8, 12)
+
+
+def is_retryable_download_error(message: str) -> bool:
+    text = (message or "").lower()
+    return not any(needle in text for needle in _NON_RETRYABLE_DOWNLOAD_ERRORS)
+
+
+def download_camera_with_retry(
+    nvr: models.NVR,
+    channel: int,
+    start_dt: datetime,
+    end_dt: datetime,
+    output_path: str,
+    progress: ProgressCallback = None,
+    *,
+    attempts: int = DEFAULT_RETRY_ATTEMPTS,
+    delays: tuple[float, ...] = DEFAULT_RETRY_DELAYS,
+    sleep: Callable[[float], None] = time.sleep,
+    cancel_check: Callable[[], bool] | None = None,
+    on_retry: Callable[[int, int, float, str], None] | None = None,
+) -> tuple[bool, str]:
+    """Download one camera, retrying transient failures automatically.
+
+    ``attempts`` is the total number of attempts (5 by default).  The default
+    delays add up to 28 seconds, leaving room for the download attempts
+    themselves inside the ~2 minute retry window.  ``on_retry`` receives
+    ``(next_attempt, total_attempts, delay, last_error)`` so callers can show
+    progress and the email/upload phases keep running after a recovery.
+    """
+    total = max(1, int(attempts))
+    last_message = "Download failed"
+    for attempt in range(1, total + 1):
+        if cancel_check and cancel_check():
+            return False, "Cancelled"
+        # Remove any partial file from a previous attempt before restarting.
+        try:
+            if os.path.exists(output_path):
+                os.remove(output_path)
+        except OSError:
+            pass
+        ok, message = download_camera(
+            nvr, channel, start_dt, end_dt, output_path, progress
+        )
+        if ok and os.path.exists(output_path) and os.path.getsize(output_path) > 0:
+            return True, message
+        last_message = message or "Download failed"
+        if attempt >= total or not is_retryable_download_error(last_message):
+            break
+        delay = float(delays[min(attempt - 1, len(delays) - 1)]) if delays else 0.0
+        if on_retry:
+            on_retry(attempt + 1, total, delay, last_message)
+        if delay > 0:
+            if cancel_check is None:
+                sleep(delay)
+            else:
+                deadline = time.monotonic() + delay
+                while time.monotonic() < deadline:
+                    if cancel_check():
+                        return False, "Cancelled"
+                    sleep(min(0.5, max(0.0, deadline - time.monotonic())))
+    return False, last_message
+
+
 # ---------------------------------------------------------------------------
 # Backward-compatible v2 helpers
 # ---------------------------------------------------------------------------

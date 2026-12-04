@@ -84,6 +84,10 @@ DEFAULT_SETTINGS: dict[str, tuple[str, bool]] = {
     "jobs.max_workers": ("2", False),
     "jobs.keep_local_days": ("7", False),
     "jobs.default_folder_name": ("CCTV_Request", False),
+    # Failed downloads are retried automatically before a job is marked
+    # failed.  Five attempts with the default delays finish in ~2 minutes.
+    "jobs.retry_attempts": ("5", False),
+    "jobs.retry_delays": ("3,5,8,12", False),
     # Health monitoring
     "health.enabled": ("true", False),
     "health.interval_minutes": ("10", False),

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 import os
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -129,70 +128,16 @@ def retry_job(
         raise HTTPException(status_code=404, detail="Job not found")
     if not _can_access(user, job):
         raise HTTPException(status_code=403, detail="You cannot retry this job")
-    if job.status in {"queued", "dispatched", "running"}:
-        raise HTTPException(status_code=400, detail="This job is still running")
 
-    result = json.loads(job.result_json) if job.result_json else {}
-    failed_rows = [
-        row for row in (result.get("cameras") or []) if row.get("status") == "failed"
+    cameras = [
+        (camera.nvr_id, camera.channel) for camera in (payload.cameras if payload else [])
     ]
-    failed_keys = {
-        (int(row.get("nvr_id") or 0), int(row.get("channel") or 0))
-        for row in failed_rows
-    }
-    failed_keys.discard((0, 0))
+    try:
+        jobs.retry_job(db, job_id, cameras)
+    except jobs.RetryError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
 
-    requested: list[tuple[int, int]] = []
-    for camera in (payload.cameras if payload else []):
-        key = (int(camera.nvr_id), int(camera.channel))
-        if key not in failed_keys:
-            raise HTTPException(
-                status_code=400,
-                detail=f"Camera CH{camera.channel} did not fail in this job",
-            )
-        if key not in requested:
-            requested.append(key)
-    if not requested:
-        requested = sorted(failed_keys)
-
-    if not requested:
-        # Older jobs only stored error strings. Fall back to the original
-        # camera list, but only for a job that actually finished with errors.
-        if job.status not in {"failed", "partial"}:
-            raise HTTPException(status_code=400, detail="No failed cameras to retry")
-        request_data = json.loads(job.request_json or "{}")
-        requested = [
-            (int(item.get("nvr_id") or 0), int(item.get("channel") or 0))
-            for item in (request_data.get("cameras") or [])
-        ]
-        requested = [key for key in requested if key != (0, 0)]
-    if not requested:
-        raise HTTPException(status_code=400, detail="No failed cameras to retry")
-
-    job.retry_json = json.dumps(
-        [{"nvr_id": nvr_id, "channel": channel} for nvr_id, channel in requested]
-    )
-    job.status = "queued"
-    job.progress = 0
-    job.message = f"Queued to retry {len(requested)} camera(s)"
-    job.error = None
-    job.finished_at = None
-    job.started_at = None
-    job.cancel_requested = False
-    db.commit()
-
-    from ..services import agents as agent_service
-
-    agent = job.agent if job.agent and job.agent.enabled else None
-    if agent is not None:
-        agent_service.dispatch_job(db, job, agent)
-    else:
-        if job.agent_id is not None:
-            job.agent_id = None
-            db.commit()
-        jobs.start_job(job.id)
-
-    audit(db, user, "job_retry", f"{job.ref} · {len(requested)} camera(s)")
+    audit(db, user, "job_retry", f"{job.ref} · retry queued")
     return {"ok": True, "job": _job_row(db.get(models.Job, job_id))}
 
 
